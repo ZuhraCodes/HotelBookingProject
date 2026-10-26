@@ -33,3 +33,8 @@ Proof: Maya cancels R101: True → Free rooms 12-14 Nov: R7, R8
 A booking can be looked up by its id.
 Check: R101 → Maya, R7, 12–14 November, Confirmed.
 Proof: Maya cancels R101: True (the service found R101 by its id with ReservationStore.find("R101"))
+
+## R6 · Failed message
+If the confirmation cannot be sent, the booking stays saved and Accepted, and the failure is reported.
+Check: the sender fails for Maya, R7, 12–14 November → Accepted R101, notification_failed = True, 1 reservation in the store.
+Proof: test_a_failed_confirmation_keeps_the_booking passes (python -m unittest -v)
