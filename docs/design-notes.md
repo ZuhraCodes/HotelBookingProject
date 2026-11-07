@@ -101,3 +101,43 @@ problem in the structure that the behaviour tests cannot see.
 - Demo: `python main.py` → the same nine lines as in "Before", compared line by line, no difference.
 - Race: `python main.py --race` → still "Double booking!" with 2 Confirmed reservations — moving code into modules does not fix bugs (P09 fixes it).
 - New: `lint-imports` → "Contracts: 3 kept, 0 broken." 11 green checks in total.
+
+# P07 design notes
+
+## API decisions
+
+- **In which order do the free rooms come?** In text order of the room number, so R10 comes
+  before R7. The `after` cursor compares text in the same way, which is why paging never skips
+  or repeats a room: a page always asks for the rooms whose number sorts after the last one the
+  client has already seen.
+- **Which key does a client compare?** `title` — the five fixed names `Unavailable`,
+  `InvalidDates`, `UnknownRoom`, `InvalidRequest` and `NotFound`. `detail` is a sentence written
+  for people and we may reword it at any time, so no client is allowed to depend on it.
+- **Is the room type a fixed list?** No. The type is catalog data that comes from the `rooms`
+  table, such as Standard or Deluxe. If the hotel adds a Suite tomorrow it is one new row, and
+  neither the contract nor the code has to change.
+
+## API tests
+
+| Test | Request | Expected answer |
+|---|---|---|
+| Search | `GET /rooms/availability?checkIn=2026-11-12&checkOut=2026-11-14` | 200 with exactly `{"checkIn":"2026-11-12","checkOut":"2026-11-14","rooms":[{"number":"R7","type":"Standard"},{"number":"R8","type":"Deluxe"}],"next":null}` |
+| Book, then book again | `POST /reservations` Maya R7 12–14 Nov, then Omar R7 13–15 Nov | 201 `{"id":"R101","status":"Confirmed","notificationFailed":false}`, then 409 with title `Unavailable` |
+| Wrong dates | `POST /reservations` R8 with checkOut equal to checkIn | 400 as `application/problem+json`, title `InvalidDates` |
+| Cancel twice | `POST /reservations` Maya, then `DELETE /reservations/R101` twice | 204, then 404 with title `NotFound` |
+
+The four tests run through FastAPI's `TestClient` against the in-memory store: no server, no
+database, about a second. The architecture checks still pass, because the new PostgreSQL classes
+live in the modules' internal code and only the wiring names them.
+
+## After
+
+- **Checks:** `python -m unittest` → 12 tests OK (8 behaviour + 4 API), and `lint-imports` →
+  "Contracts: 3 kept, 0 broken." 15 green checks. `--demo` and `--race` print the same lines as
+  in P06, and the race still double-books: 2 Confirmed reservations for R7 (P09 fixes it).
+- **The seven answers:** all seven requests of docs/api-check.md matched the expected status and
+  body exactly — 200 with R7 and R8, 201 R101, 409 Unavailable, 400 InvalidDates, 200 with only
+  R8, 204, and 404 NotFound. `&limit=1` answered one room and `"next":"R7"`.
+- **The restart check:** Maya booked R7 again (201 R102), the app was stopped and started again,
+  and the search still answered only R8. The `reservations` table holds R101 Cancelled and R102
+  Confirmed, so the booking lives in PostgreSQL and not in the app's memory.
