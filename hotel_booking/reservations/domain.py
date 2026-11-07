@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 
+from hotel_booking.rooms import Room
+
+
 @dataclass(frozen=True)
 class DateRange:
     check_in: date
@@ -22,12 +25,6 @@ class Guest:
     email: str
 
 
-@dataclass(frozen=True)
-class Room:
-    number: str
-    type: str
-
-
 class ReservationStatus(Enum):
     CONFIRMED = "Confirmed"
     CANCELLED = "Cancelled"
@@ -40,7 +37,7 @@ class Reservation:
         self.room = room
         self.stay = stay
         self.status = ReservationStatus.CONFIRMED
-    
+
     def blocks(self, room: Room, stay: DateRange) -> bool:
         return self.status == ReservationStatus.CONFIRMED and self.room == room and self.stay.overlaps(stay)
 

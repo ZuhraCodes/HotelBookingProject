@@ -1,8 +1,10 @@
 import unittest
 from datetime import date
 
-from hotel_booking import BookingService, DateRange, Guest, InMemoryReservationStore, Room
-from hotel_booking.notifications import SmsNotificationSender
+from hotel_booking.notifications.internal import SmsNotificationSender
+from hotel_booking.reservations import BookingService, DateRange, Guest
+from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.rooms import Room
 
 R7 = Room("R7", "Standard")
 R8 = Room("R8", "Deluxe")
@@ -16,16 +18,16 @@ def nov(check_in: int, check_out: int) -> DateRange:
 
 
 class FakeNotificationSender:
-    """A stand-in sender for tests: remembers what it would send, or fails on purpose."""
+    """A stand-in sender for tests: remembers the confirmations it would send, or fails on purpose."""
 
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail
         self.sent: list[str] = []
 
-    def send_confirmation(self, reservation) -> None:
+    def send_confirmation(self, confirmation) -> None:
         if self.fail:
             raise RuntimeError("The mail server is down.")
-        self.sent.append(reservation.id)
+        self.sent.append(confirmation.reservation_id)
 
 
 def new_service(failing_sender: bool = False):
