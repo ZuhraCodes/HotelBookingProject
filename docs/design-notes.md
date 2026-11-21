@@ -141,3 +141,38 @@ live in the modules' internal code and only the wiring names them.
 - **The restart check:** Maya booked R7 again (201 R102), the app was stopped and started again,
   and the search still answered only R8. The `reservations` table holds R101 Cancelled and R102
   Confirmed, so the booking lives in PostgreSQL and not in the app's memory.
+
+# P08 design notes
+
+## Cache rule
+
+- **Booking never reads the cache.** `POST /reservations` and `DELETE /reservations/{id}`
+  always ask PostgreSQL, because PostgreSQL is the source of truth and the booking rule
+  (S2) may not depend on a copy. Only `GET /rooms/availability` reads Redis.
+- The search is cache-aside: Redis first, PostgreSQL only on a miss, then keep the free
+  room numbers for 30 seconds under `availability:v{version}:{checkIn}:{checkOut}`.
+- A successful booking or cancel raises `availability:version` after the unit of work has
+  saved the change, so every older copy becomes unreachable at once. A 409, a 400 or a 404
+  changes nothing, because nothing was saved.
+- The TTL is the safety net: if an invalidation is ever missed, a copy is wrong for at most
+  30 seconds.
+- `GET /stats` counts searches, database queries, cache hits and cache misses for the
+  running app only. Each instance has its own counters, and they start at 0 at every start.
+
+## After
+
+- **Checks:** `python -m unittest` -> 14 tests OK (8 behaviour + 6 API, two of them new
+  cache tests), and `lint-imports` -> "Contracts: 3 kept, 0 broken." 17 green checks.
+  `--demo` and `--race` print the same lines as in P06, and the race still double-books:
+  2 Confirmed reservations for R7 (P09 fixes it).
+- **The two measurements:** 1,000 searches for 12-14 Nov cost 2,000 database queries,
+  average 1.6 ms and p95 1.7 ms without the cache; with cache-aside and TTL 30 s the same
+  1,000 searches cost 2 queries, 999 hits and 1 miss, average 0.6 ms and p95 0.7 ms. The
+  cache removes 1,998 of 2,000 queries; with 40 rooms it would remove 39,960 of 40,000
+  (docs/cache-experiment.md). Both runs meet S1 (p95 <= 1 s) with two rooms and one user.
+- **The stale result and its fix:** with the cache but without invalidation, a search right
+  after Maya booked R7 still listed R7, and it stayed wrong for the rest of the 30 seconds;
+  Omar's request for R7 was still refused with 409, because booking reads PostgreSQL. Raising
+  `availability:version` on every saved change fixed it: the same third search now answers
+  only R8, and the second cache test fails if the invalidate line is removed from POST.
+
