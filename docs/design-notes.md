@@ -229,3 +229,60 @@ insert rolls back only that statement. ADR-003 records the decision and its cost
   the rule no longer depends on anybody remembering it.
 - **Still open for P10:** the confirmation email is still sent inside the request.
 
+# P10 design notes
+
+## What the email was costing
+
+Sending the confirmation inside the request made a ~3 ms booking take 1.018 s, and thirty bookings
+take 30.2 s. The room is the guest's the moment the reservation commits; everything after that is
+the guest waiting to be told something they have already been told. Measurements in
+`docs/queue-trace.md`.
+
+## The five shapes rejected, and why
+
+Each reason is a property of the work, not of a library.
+
+- **Unbounded queue** - there is no limit, so the limit becomes the machine's memory, chosen by
+  accident at the worst moment. Measured: 30 bookings left 29 jobs in memory; 30,000 would have
+  killed the process and taken the bookings with it.
+- **Actor per room** - it would serialise bookings per room and so move the booking rule out of the
+  database, which ADR-003 has just decided against.
+- **Reactive pipeline** - built for many stages with backpressure in the protocol; there is only
+  one stage here.
+- **Fork-join** - splits one piece of work into parts and waits for all of them; the email is not
+  part of the booking and nobody waits for it.
+- **Structured concurrency** - guarantees work cannot outlive its scope, and the whole point here is
+  that the email outlives the request.
+- **Software transactional memory** - composes shared in-memory state without locks; there is no
+  shared state to compose, and the queue is already thread-safe.
+
+## The shape kept, and its limit
+
+**A bounded in-memory queue with one worker and counted rejections** - the simplest shape that has
+a limit, which is the right size of design for one fire-and-forget stage.
+
+What it still cannot do: survive the process dying. `kill -9` loses everything queued, and no
+counter changes and nothing is logged. The durable answer is the transactional outbox (P17).
+
+## Two smaller decisions
+
+- **Refuse, do not wait.** When the queue is full the confirmation is counted as `rejected` and the
+  request carries on. Waiting would reintroduce exactly the delay the queue exists to remove, and a
+  silent drop would make a struggling queue look like a healthy one.
+- **The Api reads the counters through the Notifications contract.** `NotificationCounts` is part of
+  the module's public contract, so `api.py` never imports `notifications.internal` and the L03
+  boundary holds. `GET /stats` only carries the four numbers when the app is wired with a queue.
+
+## After
+
+- **Checks:** `python -m unittest` -> 19 tests OK (8 behaviour + 11 API, three of them new queue
+  tests), and `lint-imports` -> "Contracts: 3 kept, 0 broken." 22 green checks.
+- **Before and after:** one booking 1.018 s -> 0.018 s; thirty bookings 30.2 s -> 0.1 s.
+- **Bounded burst:** accepted 11, rejected 19, queued 10, and eleven seconds later completed 11,
+  queued 0.
+- **Shutdown:** with the drain, accepted 11 = completed 11, queued 0. Without it, completed 3 and
+  queued 8 - still counted honestly, and lost the instant the process exits.
+- **Also fixed today:** `db/init.sql` had never been updated for P09, so a freshly created database
+  had neither the `reservation_ids` sequence nor the `reservations_no_overlap` constraint. Both are
+  now in the file.
+
