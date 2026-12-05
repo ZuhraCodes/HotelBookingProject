@@ -176,3 +176,56 @@ live in the modules' internal code and only the wiring names them.
   `availability:version` on every saved change fixed it: the same third search now answers
   only R8, and the second cache test fails if the invalidate line is removed from POST.
 
+# P09 design notes
+
+## The bug the tests could not see
+
+All 17 P08 checks passed while the app happily sold R7 twice, because every one of them
+sends one request at a time. The booking rule was kept by `BookingService.reserve`, which
+checks for an overlap and then saves - two statements, with a gap another transaction fits
+into. `tools/race_http.py` sends two bookings 500 ms apart with `HOTEL_SLOW_STEP=1`, and
+the gap is wide enough to land in every run. The full trace is in `docs/interleaving.md`.
+
+## Where a rule has to live
+
+Whatever must be true for everybody has to be enforced where everybody meets. An
+in-process lock is a promise about one process's threads: Step 4 started a second copy of
+the app on port 5081 against the same database, and the double booking came straight back
+with no code change at all. The database is the only place both instances share, so the
+rule lives there.
+
+## Four repairs, and the one we kept
+
+- **In-process lock** (list store): correct in one process, worthless in two.
+- **`SELECT ... FOR UPDATE` on a guard row**: correct; the loser waited 0.91 s.
+- **Optimistic version check**: correct; nobody waited, the loser did its work twice.
+- **Exclusion constraint**: correct, and the only one no code path can forget. Kept.
+
+The pre-check stays in front of the constraint so the ordinary case still answers a clean,
+readable `409 Unavailable` instead of a database error. `PostgresReservationStore`
+recognises SQLSTATE 23P01 on `reservations_no_overlap`, raises `OverlapRejected`, and
+`BookingService` answers `Unavailable`. The `INSERT` runs inside a SAVEPOINT so a refused
+insert rolls back only that statement. ADR-003 records the decision and its costs.
+
+## Two smaller decisions
+
+- **Ids come from a sequence.** `R` plus the row count is itself a race: two requests that
+  count before either saves both get R101, and the second `INSERT` fails on the primary key
+  instead of on the booking rule - which would hide the bug we were hunting. `nextval` never
+  hands the same number to two callers.
+- **`next_reservation_id` is counted in `GET /stats`.** It is one more question the store
+  sends to PostgreSQL, and the contract in `docs/openapi.yaml` says `databaseQueries` counts
+  every one of them. A booking therefore reports one query more than it did in P08.
+
+## After
+
+- **Checks:** `python -m unittest` -> 16 tests OK (8 behaviour + 8 API, two of them new
+  concurrency tests), and `lint-imports` -> "Contracts: 3 kept, 0 broken." 19 green checks.
+- **The race, before and after:** with two instances and no constraint, two 201s and two
+  Confirmed rows for R7. With the constraint, one 201 and one 409, and one Confirmed row.
+- **`python main.py --race`** now prints "Only one guest has R7." instead of "Double
+  booking!", because the list store checks and appends under its lock.
+- **The direct `INSERT` in psql** is refused by the constraint, which is the whole point:
+  the rule no longer depends on anybody remembering it.
+- **Still open for P10:** the confirmation email is still sent inside the request.
+
