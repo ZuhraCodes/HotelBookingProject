@@ -286,3 +286,74 @@ counter changes and nothing is logged. The durable answer is the transactional o
   had neither the `reservation_ids` sequence nor the `reservations_no_overlap` constraint. Both are
   now in the file.
 
+# P11 design notes
+
+## The bug the tests could not see
+
+The Step 1 test sends Maya's booking for R7, 12-14 November with `Idempotency-Key: k-7f3a`, ignores
+the reply as her phone did in the tunnel, and sends the identical request again. It asserts both
+answers are 201 with the same body and that exactly one reservation exists. **Against the P10 app
+the second answer was 409 Unavailable** - P09's exclusion constraint refusing Maya the room Maya had
+just booked. All 22 earlier checks passed throughout, because every one of them sends a request once.
+
+## What the duplicate-key error means now
+
+A unique violation on the key INSERT (SQLSTATE 23505) is **not a failure to handle away; it is the
+signal**. It means this exact request has been seen before, so the server does not book: it rolls
+back to the savepoint it set just before the INSERT, reads the row stored under the key, and answers
+with the reservation that row names. Only 23505 is caught - anything broader would hide real faults
+behind a cheerful 201.
+
+## Why one transaction
+
+The key claim and the booking are written by one transaction, or neither is written. Committing the
+key first and booking afterwards has a window in which the server can die leaving a key that names
+no reservation, and from then on every retry is told about a booking that was never made. Inside one
+transaction a crash at any point leaves neither row, so the retry claims the key cleanly and books.
+
+The same transaction is also what makes two **simultaneous** attempts safe: the second INSERT of the
+key waits for the first transaction to finish, then finds the key taken and is answered like any
+other retry.
+
+## Why a hash, and why 422
+
+The key says "this is the same intention"; a client can be wrong about that - a cached value, a
+user editing a form, a bug in a retry loop. Returning the stored booking would tell a guest who
+asked for R8 that she has R7. Booking the new request anyway would mean the key no longer means
+anything. **422 IdempotencyKeyReused** says exactly what is wrong, in a form a developer can debug
+from, and the title is a code like `Unavailable` and `InvalidDates` so clients can tell the problems
+apart without reading a sentence.
+
+## Backoff, jitter and the deadline
+
+Backoff alone is not enough: without jitter every client doubles at the same moment, stays in step,
+and arrives together at 100 ms, then together at 200. Full jitter - a random wait between zero and
+the current ceiling - is what spreads them out. The **deadline** is the rule people leave out: the
+helper measures on a monotonic clock started before the first attempt, so a slow attempt spends the
+budget too, and it stops when the next wait would end after nobody is listening. The test proves
+this twice: instant failures give 4 attempts and 700 ms of waiting, and 300 ms failures give 3
+attempts and 300 ms of waiting.
+
+## Smaller decisions
+
+- **`created_at` is not mapped in the ORM.** `db/init.sql` fills it with `now()`; mapping it made
+  SQLAlchemy insert an explicit NULL and the NOT NULL constraint refused every key. The app never
+  reads it - it exists for the job that deletes keys older than 24 hours.
+- **`save_changes` flushes instead of committing.** The unit of work now owns the transaction and
+  decides from the answer whether to commit it.
+- **A deadlocked INSERT is retried once.** Two requests claiming keys and inserting reservations in
+  a different order can deadlock; PostgreSQL aborts one subtransaction, and rolling back to the
+  savepoint leaves the transaction usable.
+
+## After
+
+- **Checks:** `python -m unittest` -> 23 tests OK, `lint-imports` -> "Contracts: 3 kept, 0 broken."
+- **Against PostgreSQL:** the same key twice gives the same `R101` and one row; the same key with
+  R8 gives 422 and books nothing; two different keys give R101 and R102; no header at all still
+  books; a refused booking leaves no key behind.
+- **Unchanged:** `--demo`, `--race`, `tools/measure.py` (2 database queries, 999 cache hits),
+  `tools/race_http.py` (one 201 and one 409) and `tools/burst.py` (30 accepted, 19 confirmations
+  refused and counted).
+- **Still open:** the guarantee stops at the edge of this database. A call to a payment provider
+  would need the attempt recorded before the call and marked complete after it.
+
