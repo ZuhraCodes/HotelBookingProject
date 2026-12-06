@@ -7,6 +7,10 @@ first reply can send the same request again and be told about the booking it alr
 handler now hands its answer back to the unit of work, which commits one transaction on a 2xx and
 rolls it back otherwise.
 
+P12: reads go to a replica that may be a moment behind - except a guest's own reads for a few
+seconds after she writes, which go to the primary. Every read says which database answered it in
+the Hotel-Read-From header.
+
 It lives outside the four modules and uses only their public contracts. main.py decides
 which store the endpoints use, through unit_of_work, and which cache they look in.
 """
@@ -19,11 +23,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, Header
+from fastapi import Body, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import ReadAnswer, ReadWork, ReadYourWrites
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (BookingResult, BookingService, DateRange, Guest, IdempotencyStore,
                                         Reservation, ReservationStore)
@@ -35,6 +40,15 @@ from hotel_booking.rooms import Room
 # all - which is the whole mechanism.
 Work = Callable[[BookingService, IdempotencyStore], Response]
 UnitOfWork = Callable[[Work], Response]
+
+# P12: which database answered a read. Diagnostic, for watching the replica in the lab.
+READ_FROM_HEADER = "Hotel-Read-From"
+
+
+def answered(answer: ReadAnswer) -> Response:
+    """Puts Hotel-Read-From on a read's answer, so you can see where it came from."""
+    answer.result.headers[READ_FROM_HEADER] = answer.read_from.value
+    return answer.result
 
 FIELDS = ("guestName", "guestEmail", "room", "checkIn", "checkOut")
 BODY_DETAIL = "The body must be JSON with guestName, guestEmail, room, checkIn and checkOut."
@@ -121,7 +135,8 @@ def to_http(result: BookingResult) -> JSONResponse:
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
 
-def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache: AvailabilityCache,
+def create_app(rooms: list[Room], unit_of_work: UnitOfWork, reads: ReadWork, own_writes: ReadYourWrites,
+               stats: Stats, cache: AvailabilityCache,
                notification_counts: Callable[[], NotificationCounts] | None = None) -> FastAPI:
     # docs/openapi.yaml is the contract, so FastAPI must not publish one of its own.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -146,7 +161,8 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         return JSONResponse(counters)
 
     @app.get("/rooms/availability")
-    def find_free_rooms(checkIn: str = "", checkOut: str = "", limit: str = "20", after: str = "") -> Response:
+    def find_free_rooms(request: Request, checkIn: str = "", checkOut: str = "", limit: str = "20",
+                        after: str = "") -> Response:
         check_in, check_out = parse_date(checkIn), parse_date(checkOut)
         if check_in is None or check_out is None:
             return problem(400, "InvalidDates", DATE_DETAIL)
@@ -177,12 +193,28 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
 
         stats.add("cacheMisses")
 
-        def search(service: BookingService, keys: IdempotencyStore) -> Response:
+        def search(service: BookingService) -> Response:
             free = service.find_free_rooms(stay)
             cache.set(cache_key, ",".join(sorted(room.number for room in free)))
             return answer(free)
 
-        return unit_of_work(search)
+        # P12: a search may be a moment old, so it goes to the replica - unless this guest has just
+        # written, in which case her own booking must already be visible to her.
+        return answered(reads(own_writes.choose(request), search))
+
+    # P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+    # has just written: she reads the primary, which certainly has her booking.
+    @app.get("/reservations/{reservation_id}")
+    def read_reservation(request: Request, reservation_id: str) -> Response:
+        def find(service: BookingService) -> JSONResponse:
+            found = service.find_reservation(reservation_id)
+            if found is None:
+                return problem(404, "NotFound", f"There is no reservation {reservation_id}.")
+            return JSONResponse({"id": found.id, "room": found.room.number,
+                                 "checkIn": found.stay.check_in.isoformat(),
+                                 "checkOut": found.stay.check_out.isoformat(), "status": found.status.value})
+
+        return answered(reads(own_writes.choose(request), find))
 
     @app.post("/reservations")
     def reserve(body: Any = Body(None),
@@ -226,6 +258,7 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         answer = unit_of_work(book)
         if answer.status_code == 201:
             cache.invalidate()  # after the unit of work: the booking is saved in PostgreSQL
+            own_writes.remember(answer)  # P12: her next reads go to the primary for a while
         return answer
 
     @app.delete("/reservations/{reservation_id}")
@@ -238,6 +271,7 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         answer = unit_of_work(do_cancel)
         if answer.status_code == 204:
             cache.invalidate()  # after the unit of work: the cancel is saved in PostgreSQL
+            own_writes.remember(answer)  # P12: a cancel is a write too
         return answer
 
     return app

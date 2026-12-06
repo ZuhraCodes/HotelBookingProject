@@ -1,4 +1,4 @@
-"""P11 - Hotel booking: the P10 app with a booking that can be retried safely.
+"""P12 - Hotel booking: the P11 app with a read replica, and a guest who sees her own writes.
 
 python main.py          the HTTP API on http://localhost:5080 (HOTEL_PORT changes the port)
 python main.py --demo   the P06 demo, on a list in memory
@@ -12,6 +12,10 @@ and HOTEL_WORKERS size the queue that keeps that out of the request (P10).
 
 P11 gives every request one explicit transaction, shared by the reservations and the idempotency
 keys, so a repeated Idempotency-Key collides in the database instead of booking again.
+
+P12 adds a second PostgreSQL on HOTEL_REPLICA_PORT that copies the first. Reads that may be a
+moment old go there; a guest who has just written reads the primary for
+HOTEL_READ_YOUR_WRITES_SECONDS seconds.
 """
 from __future__ import annotations
 
@@ -19,16 +23,19 @@ import os
 import sys
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable
 
 import uvicorn
 from redis import Redis
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from fastapi.responses import Response
 
 from hotel_booking.api import CountingReservationStore, Stats, Work, create_app
+from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
 from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
@@ -114,6 +121,13 @@ def run_api() -> None:
     cache = AvailabilityCache(RedisKeyValueStore(redis))
     # P09 Step 1 widens the gap between the check and the save, so the race happens every run.
     slow_step = float(os.getenv("HOTEL_SLOW_STEP", "0"))
+    # P12: the same tables on the replica, through a second engine: one engine is one database.
+    replica = create_engine(
+        f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_REPLICA_PORT', '5433')}/hotel")
+    # P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+    # than the lag measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
+    own_writes = ReadYourWrites(lambda: datetime.now(timezone.utc),
+                                timedelta(seconds=int(os.getenv("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))))
 
     def unit_of_work(work: Work) -> Response:
         # One request: a fresh store over its own session, counted for GET /stats; save what changed
@@ -134,9 +148,30 @@ def run_api() -> None:
                 transaction.rollback()
             return answer
 
+    def read_on(database: Engine, work: Callable[[BookingService], Response]) -> Response:
+        # Closing the session ends the read's implicit transaction without saving anything.
+        with Session(database) as session:
+            store = PostgresReservationStore(session, rooms)
+            return work(BookingService(rooms, CountingReservationStore(store, stats), notifications))
+
+    # P12: one read, on the database the API asked for. No transaction is committed and nothing is
+    # saved: a read changes nothing. If the replica fails to answer - stopped, restarting,
+    # refusing connections - the read is asked again on the primary, which always has the answer,
+    # and Hotel-Read-From says so.
+    def reads(wanted: ReadFrom, work: Callable[[BookingService], Response]) -> ReadAnswer:
+        if wanted == ReadFrom.REPLICA:
+            try:
+                return ReadAnswer(read_on(replica, work), ReadFrom.REPLICA)
+            except OperationalError as error:
+                # SQLAlchemy's OperationalError is what psycopg raises for a database that cannot
+                # be reached or stops mid-query. Anything else is a bug and is not caught.
+                # psycopg's message spans several lines, so it is folded into one.
+                print(f"The replica did not answer ({' '.join(str(error.orig).split())}); reading from the primary.")
+        return ReadAnswer(read_on(engine, work), ReadFrom.PRIMARY)
+
     # P09 Step 4 starts a second instance with HOTEL_PORT=5081, against the same database.
     try:
-        uvicorn.run(create_app(rooms, unit_of_work, stats, cache, notifications.counts),
+        uvicorn.run(create_app(rooms, unit_of_work, reads, own_writes, stats, cache, notifications.counts),
                     host="localhost", port=int(os.getenv("HOTEL_PORT", "5080")))
     finally:
         # P10 Step 6: drain the queue before the worker stops, so a polite shutdown owes nobody
