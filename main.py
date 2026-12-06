@@ -1,4 +1,4 @@
-"""P12 - Hotel booking: the P11 app with a read replica, and a guest who sees her own writes.
+"""P12b - Hotel booking: a booking and its deposit, in two databases, committed together or not at all.
 
 python main.py          the HTTP API on http://localhost:5080 (HOTEL_PORT changes the port)
 python main.py --demo   the P06 demo, on a list in memory
@@ -16,6 +16,10 @@ keys, so a repeated Idempotency-Key collides in the database instead of booking 
 P12 adds a second PostgreSQL on HOTEL_REPLICA_PORT that copies the first. Reads that may be a
 moment old go there; a guest who has just written reads the primary for
 HOTEL_READ_YOUR_WRITES_SECONDS seconds.
+
+P12b adds the payments database on HOTEL_PAYMENTS_PORT. A booking takes a deposit there and in the
+hotel database, and the two are committed with two-phase commit. HOTEL_CRASH_BETWEEN_PHASES=1 stops
+the app between the decision and the commits, which is Step 5.
 """
 from __future__ import annotations
 
@@ -34,10 +38,12 @@ from sqlalchemy.orm import Session
 
 from fastapi.responses import Response
 
-from hotel_booking.api import CountingReservationStore, Stats, Work, create_app
+from hotel_booking.api import CountingReservationStore, Stats, Work, create_app, problem
 from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
 from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
+from hotel_booking.api_commit import Outcome, PostgresDecisionLog, PostgresParticipant, TwoPhaseCommit
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
+from hotel_booking.payments.internal import InMemoryPaymentService, PostgresPaymentService, STARTING_BALANCES
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import (InMemoryReservationStore, PostgresIdempotencyStore,
                                                  PostgresReservationStore)
@@ -65,7 +71,7 @@ def names(rooms: list[Room]) -> str:
 def run_demo() -> None:
     store = InMemoryReservationStore()
     email = EmailNotificationSender()
-    service = BookingService(CATALOG.all(), store, email)
+    service = BookingService(CATALOG.all(), store, InMemoryPaymentService(STARTING_BALANCES), email)
 
     print(f"Free rooms 12-14 Nov: {names(service.find_free_rooms(nov(12, 14)))}")
     print(f"Maya books R7 12-14 Nov: {service.reserve(MAYA, R7, nov(12, 14))}")
@@ -81,7 +87,8 @@ def run_demo() -> None:
 def run_race() -> None:
     store = InMemoryReservationStore()
     # Each request now spends half a second between checking and saving.
-    service = BookingService(CATALOG.all(), store, EmailNotificationSender(), slow_step_seconds=0.5)
+    service = BookingService(CATALOG.all(), store, InMemoryPaymentService(STARTING_BALANCES),
+                             EmailNotificationSender(), slow_step_seconds=0.5)
     stay = nov(12, 14)
     results: dict[str, BookingResult] = {}
 
@@ -128,31 +135,67 @@ def run_api() -> None:
     # than the lag measured in Step 2; HOTEL_READ_YOUR_WRITES_SECONDS changes it.
     own_writes = ReadYourWrites(lambda: datetime.now(timezone.utc),
                                 timedelta(seconds=int(os.getenv("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))))
+    # P12b: the payments database, a second PostgreSQL that commits on its own. A stopped one must
+    # answer at once, so a booking is refused in two seconds rather than hanging. pool_pre_ping
+    # checks a pooled connection before using it, so a payments database that was stopped and
+    # started again is simply connected to afresh.
+    payments_url = f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_PAYMENTS_PORT', '5434')}/payments"
+    payments = create_engine(payments_url, pool_pre_ping=True, connect_args={"connect_timeout": 2})
+    # P12b: the coordinator's own small pools, one per database. COMMIT PREPARED and the decision
+    # never wait for a connection a request is holding, and nothing connects until it is needed.
+    hotel_commits = create_engine(engine.url, pool_size=2, max_overflow=0, pool_pre_ping=True)
+    payments_commits = create_engine(payments_url, pool_size=2, max_overflow=0, pool_pre_ping=True,
+                                     connect_args={"connect_timeout": 2})
+
+    def between_phases(transaction: str) -> None:
+        # Step 5: the coordinator dies after the decision is written and before anybody is told.
+        # os._exit stops the process at once, the way a crash does: nothing unwinds, nothing is sent.
+        if os.getenv("HOTEL_CRASH_BETWEEN_PHASES") == "1":
+            print(f"HOTEL_CRASH_BETWEEN_PHASES: booking-{transaction} and payment-{transaction} are prepared "
+                  "and the decision is written; stopping before either database is told.", flush=True)
+            os._exit(1)
+
+    coordinator = TwoPhaseCommit(PostgresDecisionLog(hotel_commits), between_phases)
 
     def unit_of_work(work: Work) -> Response:
         # One request: a fresh store over its own session, counted for GET /stats; save what changed
         # at the end. P11 makes it one transaction, shared by the reservations and the idempotency
         # keys, and commits only when the request succeeded - so a refused booking leaves no key
         # behind, and a crash midway leaves neither the key nor the booking.
-        # If work raises, closing the session rolls the transaction back.
-        with Session(engine) as session:
+        # P12b adds a second transaction, in the payments database, opened only when a deposit is
+        # taken - so a cancel or a read never needs the payments database.
+        # If work raises, closing the sessions rolls both transactions back.
+        with Session(engine) as session, Session(payments) as payments_session:
             transaction = session.begin()
             store = PostgresReservationStore(session, rooms)
             keys = PostgresIdempotencyStore(session)
-            answer = work(BookingService(rooms, CountingReservationStore(store, stats), notifications,
+            deposits = PostgresPaymentService(payments_session)
+            answer = work(BookingService(rooms, CountingReservationStore(store, stats), deposits, notifications,
                                          slow_step_seconds=slow_step), keys)
             store.save_changes()
-            if 200 <= answer.status_code < 300:
+            if not 200 <= answer.status_code < 300:
+                transaction.rollback()  # and the payments transaction, if any, when its session closes
+                return answer
+            if deposits.taken_for is None:
+                # A cancel, or a retry answered from its key: only the hotel database changed.
                 transaction.commit()
-            else:
-                transaction.rollback()
+                return answer
+            # P12b: two databases changed. They commit together, or neither does.
+            outcome = coordinator.commit(deposits.taken_for, [
+                PostgresParticipant("booking", session, hotel_commits),
+                PostgresParticipant("payment", payments_session, payments_commits),
+            ])
+            if outcome == Outcome.ABORTED:
+                return problem(503, "NotBooked",
+                               "The two databases could not both promise to commit, so nothing was booked.")
             return answer
 
     def read_on(database: Engine, work: Callable[[BookingService], Response]) -> Response:
         # Closing the session ends the read's implicit transaction without saving anything.
         with Session(database) as session:
             store = PostgresReservationStore(session, rooms)
-            return work(BookingService(rooms, CountingReservationStore(store, stats), notifications))
+            return work(BookingService(rooms, CountingReservationStore(store, stats),
+                                       InMemoryPaymentService({}), notifications))
 
     # P12: one read, on the database the API asked for. No transaction is committed and nothing is
     # saved: a read changes nothing. If the replica fails to answer - stopped, restarting,

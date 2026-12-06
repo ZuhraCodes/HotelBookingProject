@@ -132,6 +132,14 @@ def to_http(result: BookingResult) -> JSONResponse:
                              "notificationFailed": result.notification_failed}, 201)
     if result.outcome == "Unavailable":
         return problem(409, "Unavailable", "The room is booked for at least one night of this stay.")
+    # P12b: the guest's account could not pay the deposit of 120 EUR a night. Nothing was booked
+    # and nothing was taken.
+    if result.outcome == "DepositDeclined":
+        return problem(402, "DepositDeclined", "The deposit for this stay could not be taken.")
+    # P12b: the payments database did not answer, so nothing is known about the money and the
+    # booking must not go ahead. The same request can simply be sent again.
+    if result.outcome == "PaymentsUnavailable":
+        return problem(503, "NotBooked", "The payments database did not answer, so nothing was booked.")
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
 
