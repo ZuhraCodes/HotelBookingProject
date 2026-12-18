@@ -29,9 +29,10 @@ from fastapi.responses import JSONResponse, Response
 
 from hotel_booking.api_cache import AvailabilityCache
 from hotel_booking.api_reads import ReadAnswer, ReadWork, ReadYourWrites
+from hotel_booking.api_saga import BookingSaga, Outcome, SagaAnswer
 from hotel_booking.notifications import NotificationCounts
-from hotel_booking.reservations import (BookingResult, BookingService, DateRange, Guest, IdempotencyStore,
-                                        Reservation, ReservationStore)
+from hotel_booking.reservations import (BookingService, DateRange, Guest, IdempotencyStore,
+                                        Reservation, ReservationStore, SpecialRequestEdit)
 from hotel_booking.rooms import Room
 
 # One request's work (P11). The endpoint hands the unit of work a function; the unit of work opens
@@ -53,6 +54,11 @@ def answered(answer: ReadAnswer) -> Response:
 FIELDS = ("guestName", "guestEmail", "room", "checkIn", "checkOut")
 BODY_DETAIL = "The body must be JSON with guestName, guestEmail, room, checkIn and checkOut."
 DATE_DETAIL = "checkIn and checkOut must be dates such as 2026-11-12."
+# P12c Step 5: the special request, and the version an edit was based on.
+SPECIAL_REQUEST_LIMIT = 200
+MAX_COUNTER = 2 ** 31 - 1
+EDIT_DETAIL = ("The body must be JSON with specialRequest (a text of 1 to 200 characters, or null) and "
+               "basedOn (an object of machine names and whole counts).")
 
 
 def hash_request(*fields: str) -> str:
@@ -108,11 +114,41 @@ class CountingReservationStore:
         self._stats.add("databaseQueries")
         return self._store.count_confirmed(room, stay)
 
+    # P12c Step 5: the special request's three calls, counted like every other question.
+    def lock_special_request(self, reservation_id: str):
+        self._stats.add("databaseQueries")
+        return self._store.lock_special_request(reservation_id)
 
-def problem(status: int, title: str, detail: str) -> JSONResponse:
+    def write_special_request(self, reservation_id: str, request_text, version) -> None:
+        self._stats.add("databaseQueries")
+        self._store.write_special_request(reservation_id, request_text, version)
+
+    def keep_clash(self, reservation_id: str, kept, other_text, other_version) -> None:
+        self._stats.add("databaseQueries")
+        self._store.keep_clash(reservation_id, kept, other_text, other_version)
+
+
+class Problem(JSONResponse):
+    """Problem details (RFC 9457): every error has the same three keys.
+
+    keeps_writes marks the one refusal that still has something to write down: a clash keeps both
+    sides of the edit for the front desk (P12c Step 5), so its transaction is committed even though
+    the answer is a 409. Every other refusal leaves the database exactly as it was."""
+
+    def __init__(self, status: int, title: str, detail: str, keeps_writes: bool = False) -> None:
+        super().__init__({"title": title, "status": status, "detail": detail}, status,
+                         media_type="application/problem+json")
+        self.keeps_writes = keeps_writes
+
+
+def problem(status: int, title: str, detail: str, keeps_writes: bool = False) -> Problem:
     """Problem details (RFC 9457): every error has the same three keys."""
-    return JSONResponse({"title": title, "status": status, "detail": detail}, status,
-                        media_type="application/problem+json")
+    return Problem(status, title, detail, keeps_writes)
+
+
+def keeps_writes(answer: Response) -> bool:
+    """Whether a request that was refused still wrote something the transaction must keep."""
+    return 200 <= answer.status_code < 300 or getattr(answer, "keeps_writes", False)
 
 
 def parse_date(text: Any) -> date | None:
@@ -125,26 +161,67 @@ def parse_date(text: Any) -> date | None:
         return None
 
 
-def to_http(result: BookingResult) -> JSONResponse:
-    """Turns a booking answer into an HTTP status code and a JSON body (L04)."""
-    if result.outcome == "Accepted":
-        return JSONResponse({"id": result.reservation_id, "status": "Confirmed",
-                             "notificationFailed": result.notification_failed}, 201)
-    if result.outcome == "Unavailable":
-        return problem(409, "Unavailable", "The room is booked for at least one night of this stay.")
-    # P12b: the guest's account could not pay the deposit of 120 EUR a night. Nothing was booked
-    # and nothing was taken.
-    if result.outcome == "DepositDeclined":
-        return problem(402, "DepositDeclined", "The deposit for this stay could not be taken.")
-    # P12b: the payments database did not answer, so nothing is known about the money and the
-    # booking must not go ahead. The same request can simply be sent again.
-    if result.outcome == "PaymentsUnavailable":
-        return problem(503, "NotBooked", "The payments database did not answer, so nothing was booked.")
+def to_http(answer: SagaAnswer) -> JSONResponse:
+    """Turns the saga's answer into an HTTP status code and a JSON body (L04)."""
+    if answer.outcome == Outcome.BOOKED:
+        # The confirmation is a row in the same commit as the booking (the outbox): it cannot fail apart.
+        return JSONResponse({"id": answer.reservation_id, "status": "Confirmed", "notificationFailed": False}, 201)
+    if answer.outcome == Outcome.DEPOSIT_DECLINED:
+        return problem(402, "DepositDeclined",
+                       "The card company declined the deposit for this stay. Nothing was taken.")
+    if answer.outcome == Outcome.ROOM_WITHDRAWN:
+        return problem(409, "RoomWithdrawn", "The room went out of service before the booking could be "
+                                             "confirmed. Any deposit taken is being refunded.")
+    if answer.outcome == Outcome.DEPOSIT_UNCONFIRMED:
+        return problem(503, "DepositUnconfirmed", "The card company did not answer, so nothing was booked. "
+                                                  "Any deposit it took will be refunded.")
+    if answer.in_progress:
+        response = problem(409, "BookingInProgress", "This booking is still being made. Send the same request "
+                                                     "again in a moment.")
+        response.headers["Retry-After"] = "1"
+        return response
+    if answer.key_reused:
+        return problem(422, "IdempotencyKeyReused", "This key was used for a different request.")
+    if answer.refused == "Unavailable":
+        return problem(409, "Unavailable",
+                       "The room is booked, or out of service, for at least one night of this stay.")
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
 
+def edit_to_http(edit: SpecialRequestEdit, reservation_id: str) -> JSONResponse:
+    """P12c Step 5: what happened to one special-request edit."""
+    if edit.outcome == "Applied":
+        return JSONResponse({"id": reservation_id, "specialRequest": edit.text, "version": edit.version})
+    if edit.outcome == "Stale":
+        return problem(409, "VersionStale", "Your copy is older than the reservation's: read it again, then "
+                                            "make your change.")
+    if edit.outcome == "Clash":
+        return problem(409, "EditClash", "This change and the reservation's were made without seeing each "
+                                         "other. Both are kept; the front desk will decide.",
+                       keeps_writes=True)
+    if edit.outcome == "Ahead":
+        return problem(400, "InvalidRequest", "basedOn counts changes on machine A that machine A never made.")
+    return problem(404, "NotFound", f"There is no confirmed reservation {reservation_id}.")
+
+
+def parse_edit(body: Any) -> tuple[str | None, dict[str, int]] | None:
+    """The special request and the version it was based on, or None if the body is not that."""
+    if not isinstance(body, dict) or "specialRequest" not in body or "basedOn" not in body:
+        return None
+    request_text, based_on = body["specialRequest"], body["basedOn"]
+    # null is the only way to say "nothing": an empty text is refused, not stored as a second "nothing".
+    if request_text is not None and (not isinstance(request_text, str)
+                                     or not 1 <= len(request_text) <= SPECIAL_REQUEST_LIMIT):
+        return None
+    if not isinstance(based_on, dict) or not all(
+            isinstance(name, str) and type(count) is int and 0 <= count <= MAX_COUNTER
+            for name, count in based_on.items()):
+        return None
+    return request_text, based_on
+
+
 def create_app(rooms: list[Room], unit_of_work: UnitOfWork, reads: ReadWork, own_writes: ReadYourWrites,
-               stats: Stats, cache: AvailabilityCache,
+               saga: BookingSaga, stats: Stats, cache: AvailabilityCache,
                notification_counts: Callable[[], NotificationCounts] | None = None) -> FastAPI:
     # docs/openapi.yaml is the contract, so FastAPI must not publish one of its own.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -220,7 +297,8 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, reads: ReadWork, own
                 return problem(404, "NotFound", f"There is no reservation {reservation_id}.")
             return JSONResponse({"id": found.id, "room": found.room.number,
                                  "checkIn": found.stay.check_in.isoformat(),
-                                 "checkOut": found.stay.check_out.isoformat(), "status": found.status.value})
+                                 "checkOut": found.stay.check_out.isoformat(), "status": found.status.value,
+                                 "specialRequest": found.special_request, "version": found.version})
 
         return answered(reads(own_writes.choose(request), find))
 
@@ -237,36 +315,30 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, reads: ReadWork, own
             return problem(400, "UnknownRoom", f"There is no room {body['room']}.")
 
         guest, stay = Guest(body["guestName"], body["guestEmail"]), DateRange(check_in, check_out)
-        # P11: no Idempotency-Key header means exactly the P10 behaviour. Only a request that
-        # carries one takes the new path.
-        key = idempotency_key
-        request_hash = hash_request(*(body[field] for field in FIELDS))
-
-        def book(service: BookingService, keys: IdempotencyStore) -> Response:
-            if key is None:
-                return to_http(service.reserve(guest, room, stay))
-
-            # 1. Claim the key. The database decides who was first.
-            claim = keys.claim(key, request_hash)
-            if not claim.claimed:
-                # 2. Seen before. Is it the same request, or the same key on a different one?
-                if claim.stored_hash != request_hash:
-                    return problem(422, "IdempotencyKeyReused", "This key was used for a different request.")
-                return JSONResponse({"id": claim.stored_reservation_id, "status": "Confirmed",
-                                     "notificationFailed": False}, 201)
-
-            # 3. A new key: do the booking exactly as P10 does.
-            booking = service.reserve(guest, room, stay)
-            if booking.outcome == "Accepted" and booking.reservation_id is not None:
-                keys.complete(key, booking.reservation_id)  # 4. the key now answers for this reservation
-            else:
-                keys.release(key)  # refused: let a later attempt try again
-            return to_http(booking)
-
-        answer = unit_of_work(book)
+        # P12c: the booking is a saga - hold the room, charge the card, confirm. The saga owns its own
+        # transactions, clears the search cache after every step that changed a room, and writes the
+        # outbox note in the same commit as the confirmation.
+        answer = to_http(saga.book(guest, room, stay, idempotency_key,
+                                   hash_request(*(body[field] for field in FIELDS))))
         if answer.status_code == 201:
-            cache.invalidate()  # after the unit of work: the booking is saved in PostgreSQL
             own_writes.remember(answer)  # P12: her next reads go to the primary for a while
+        return answer
+
+    # P12c Step 5: the guest's special request, with the version it was based on.
+    @app.put("/reservations/{reservation_id}/special-request")
+    def update_special_request(reservation_id: str, body: Any = Body(None)) -> Response:
+        edit = parse_edit(body)
+        if edit is None:
+            return problem(400, "InvalidRequest", EDIT_DETAIL)
+        request_text, based_on = edit
+
+        def change(service: BookingService, _keys: IdempotencyStore) -> Response:
+            return edit_to_http(service.edit_special_request(reservation_id, request_text, based_on),
+                                reservation_id)
+
+        answer = unit_of_work(change)
+        if answer.status_code == 200:
+            own_writes.remember(answer)  # P12: her next read must show her new version
         return answer
 
     @app.delete("/reservations/{reservation_id}")

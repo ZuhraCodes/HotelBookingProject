@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Hotel booking API
-  version: 1.5.0
+  version: 1.6.0
   description: Search free rooms, book a room and cancel a reservation.
 servers:
   - url: http://localhost:5080
@@ -83,20 +83,24 @@ paths:
           description: InvalidRequest when the body is not JSON (or not sent as application/json) or a field is missing, empty or not text; InvalidDates when a date is not a date such as 2026-11-12 or checkOut is not after checkIn; UnknownRoom when the hotel has no such room.
         "409":
           $ref: "#/components/responses/Problem"
-          description: Unavailable when the room is booked for at least one night of the stay.
+          description: >-
+            Unavailable when the room is booked, or out of service, for at least one night of the
+            stay; RoomWithdrawn when the room went out of service after the deposit was taken (it is
+            being refunded); BookingInProgress when a repeat arrives while its booking is still being
+            made - send the same request again in a moment (Retry-After: 1).
         "402":
           $ref: "#/components/responses/Problem"
           description: >-
-            DepositDeclined when the guest's account cannot pay the deposit, 120 EUR a night.
-            Nothing is booked and nothing is taken.
+            DepositDeclined when the card company declines the deposit, 120 EUR a night. Nothing is
+            booked and nothing is taken; the reservation is left Cancelled.
         "422":
           $ref: "#/components/responses/Problem"
           description: IdempotencyKeyReused when the Idempotency-Key was already used for a different request.
         "503":
           $ref: "#/components/responses/Problem"
           description: >-
-            NotBooked when the payments database did not answer, or the two databases could not both
-            promise to commit. Nothing is booked and nothing is taken; the same request can be sent again.
+            DepositUnconfirmed when the card company did not answer, so nothing was booked. Any
+            deposit it took will be refunded; the same request can be sent again.
   /reservations/{id}:
     get:
       operationId: getReservation
@@ -150,6 +154,48 @@ paths:
         "404":
           $ref: "#/components/responses/Problem"
           description: NotFound when there is no confirmed reservation with this id.
+  /reservations/{id}/special-request:
+    put:
+      operationId: updateSpecialRequest
+      summary: The guest's special request, with the version it was based on
+      description: >-
+        P12c: every edit says which version it saw. The same version is accepted and counted; an older
+        one is refused with VersionStale; one that neither saw the other is kept in full and answered
+        with EditClash, for the front desk to decide. No clock decides anything.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+          example: R101
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [specialRequest, basedOn]
+              properties:
+                specialRequest: { type: string, nullable: true, minLength: 1, maxLength: 200 }
+                basedOn:
+                  type: object
+                  additionalProperties: { type: integer, minimum: 0 }
+            example: { specialRequest: late checkout, basedOn: {} }
+      responses:
+        "200":
+          description: Stored, with the version it now has.
+          content:
+            application/json:
+              example: { id: R101, specialRequest: late checkout, version: { A: 1 } }
+        "400":
+          $ref: "#/components/responses/Problem"
+          description: InvalidRequest when the body is not a special request and a version.
+        "404":
+          $ref: "#/components/responses/Problem"
+          description: NotFound when there is no confirmed reservation with this id.
+        "409":
+          $ref: "#/components/responses/Problem"
+          description: VersionStale when the edit is older than what is stored; EditClash when neither saw the other.
   /stats:
     get:
       operationId: getStats
@@ -210,7 +256,13 @@ components:
         room: { type: string, example: R7 }
         checkIn: { type: string, format: date, example: "2026-11-12" }
         checkOut: { type: string, format: date, example: "2026-11-14" }
-        status: { type: string, enum: [Confirmed, Cancelled] }
+        status: { type: string, enum: [Pending, Confirmed, Cancelled] }
+        specialRequest: { type: string, nullable: true, example: late checkout }
+        version:
+          type: object
+          additionalProperties: { type: integer }
+          description: One counter per machine that has changed the special request. A is this app; B is the front desk's tablet.
+          example: { A: 1 }
 
     Problem:
       type: object
@@ -219,7 +271,8 @@ components:
         title:
           type: string
           enum: [Unavailable, InvalidDates, UnknownRoom, InvalidRequest, NotFound, IdempotencyKeyReused,
-                 DepositDeclined, NotBooked]
+                 DepositDeclined, NotBooked, RoomWithdrawn, DepositUnconfirmed, BookingInProgress,
+                 VersionStale, EditClash]
           description: >-
             The error's name. Clients compare this value; detail is for people. New titles can be
             added in a later version, so treat a title you do not know as a generic error for its

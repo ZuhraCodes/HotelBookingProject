@@ -54,3 +54,8 @@ class IdempotencyStore(Protocol):
         to try again. A rolled-back transaction would also undo the claim - this is the orderly
         case, where nothing crashed and the server simply answered 409."""
         ...
+
+    def release_for(self, reservation_id: str) -> None:
+        """P12c: the saga decided "not booked" for this reservation, so whichever key claimed it is
+        freed - the key is known by the reservation it produced, not by its own name."""
+        ...

@@ -1,6 +1,8 @@
 # ADR-004: Send confirmation emails from a bounded queue
 
-- Status: accepted
+- Status: **superseded by ADR-008** (P12c, 2026-12-06). The queue in memory is replaced by an outbox
+  row written in the booking's own transaction, which cannot be refused for being full and survives a
+  restart. What is below was true of P10 and is kept for the measurements and the five rejected shapes.
 - Date: 2026-12-05
 - Supersedes: nothing. Extends ADR-003 (the booking rule in the database).
 

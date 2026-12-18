@@ -357,3 +357,203 @@ attempts and 300 ms of waiting.
 - **Still open:** the guarantee stops at the edge of this database. A call to a payment provider
   would need the attempt recorded before the call and marked complete after it.
 
+
+# P12 design notes
+
+## Why the refresh said 404 when the booking existed
+
+The booking was committed on the **primary**; the refresh was answered by the **replica**, which had
+not replayed it yet. Both servers were telling the truth about the data they held. With the
+replica's replay paused the window lasts forever, which is how the bug becomes something you can
+look at: `201 R101` from the booking, then `404 NotFound` with `Hotel-Read-From: replica` from the
+refresh, and `200` again the moment replay resumed.
+
+## Which number to trust, and the window
+
+`bytes_behind` right after a write; `replay_lag` only when things are quiet. `replay_lag` is the lag
+of the last change the replica **confirmed**, so during a burst it reports a past that has stopped
+being true - it said 1.9 ms while the replica was 32 MB behind. Three bursts of 200 000 rows took
+134, 190 and 113 ms to reach the replica, so the read-your-writes window is **5 seconds**: about
+thirty times the worst of those, and a few thousand times the lag after one booking.
+
+## Where the promise lives
+
+In a **cookie on the guest's side**, not in this process. It therefore works whichever instance
+answers her next request - P09 already runs two - and it ends with her session. That is also its
+limit: the promise belongs to the device, so Maya on her laptop is a new reader like anybody else.
+A cookie the server cannot parse is treated as no cookie, so the worst a forged one can do is send
+its own reads to the primary.
+
+## Two shapes the refactor forced
+
+- **The search left the unit of work.** A search is a read, so it now goes through the `reads`
+  function, which opens a session on whichever database was asked for and commits nothing. Only
+  `POST` and `DELETE` still use the one transaction from P11.
+- **The fallback is in the wiring, not the API.** `api.py` asks for a database; `main.py` decides
+  what the two databases are and what to do when one of them does not answer. The API only reports
+  which one answered, in `Hotel-Read-From`.
+
+## What Step 5 showed
+
+Stopping the replica with asynchronous replication cost nothing: reads fell back to the primary
+(200, `Hotel-Read-From: primary`) and a booking answered 201 in 6 ms. Turning on
+`synchronous_commit = remote_apply` removed stale reads entirely - and then stopping the replica
+stopped the bookings: curl got no answer in 10 seconds, the primary sat in `SyncRep`, and
+`count(*)` was 0. When the replica came back the count was 1. The booking had succeeded all along
+and the guest was never told. The primary was put back to `async`.
+
+## After
+
+- **Checks:** `python -m unittest` -> 27 tests OK, `lint-imports` -> "Contracts: 3 kept, 0 broken."
+  30 green.
+- **The replica:** `pg_stat_replication` shows `streaming | async`; `pg_is_in_recovery()` is `t`;
+  an INSERT on it is refused with "cannot execute INSERT in a read-only transaction".
+- **Verified live:** paused replay -> her refresh 200 from the primary, everybody else 404 from the
+  replica, and 404 from the replica again six seconds later when the cookie had expired.
+- **Still open:** no timeout on a replica that takes the connection and never answers, and a cached
+  search can hold a stale answer for the cache's 30 seconds. ADR-006 records both.
+
+# P12b design notes
+
+## Why one COMMIT stopped being enough
+
+The deposit lives in a second PostgreSQL that commits on its own. Committing the booking and the
+deposit one after the other leaves a window: in Step 2, by hand, the hotel database committed R901
+and the payments session ended before its COMMIT, leaving a room booked, nobody paid, and Omar's
+500.00 untouched. Nothing recorded that the two belonged together, so nothing would ever have
+finished the second half.
+
+## The protocol, in the order it must happen
+
+1. `PREPARE TRANSACTION` on both - each database writes its work and a promise to disk and holds its
+   locks. A promise outlives the session that made it, which is the whole point.
+2. The **decision**, written to the `decisions` table in a transaction of its own, **before anybody
+   is told**. That ordering is what makes recovery possible: no row can mean "we were told to
+   commit", so no row is safely a rollback.
+3. `COMMIT PREPARED` on both.
+
+A no in phase one aborts everything. After the decision, nothing is ever undone - a COMMIT PREPARED
+that does not go through is finished later, by hand.
+
+## Two decisions about connections
+
+- **The coordinator has its own small pools**, one per database. `COMMIT PREPARED` may not run
+  inside a transaction block, and it must never wait for a connection a request is still holding -
+  that is a deadlock between the coordinator and the request it is finishing.
+- **The payments engine has a 2-second connect timeout and `pool_pre_ping`.** A stopped payments
+  database then answers at once (503 in 0.005 s measured) instead of hanging the booking, and a
+  database that was stopped and started again is simply connected to afresh.
+
+## Which answers leave what
+
+| Answer | Hotel database | Payments database |
+|---|---|---|
+| 201 | the reservation, and a `decisions` row: commit | the payment, and the deposit taken |
+| 402 DepositDeclined | nothing | nothing - the account never matched |
+| 409 Unavailable | nothing | nothing - rolled back with the booking |
+| 503 NotBooked (payments silent) | nothing | nothing - it was not answering |
+| 503 NotBooked (a PREPARE failed) | a `decisions` row: abort, promise undone | its work rolled back |
+| 500 (the decision could not be written) | still prepared | still prepared - finish by hand |
+
+## What a dead coordinator leaves
+
+Step 5 killed the app between the decision and the commits. Both halves stayed prepared, and another
+guest's booking for an overlapping night waited on `transactionid` with `pg_blocking_pids` = `{0}` -
+**no session is blocking him**, because a prepared transaction holds its locks without one. Six locks
+in the hotel database and four in payments had an empty `pid`. No timeout ends that wait. Reading
+`decisions` (it said `commit`) and running `COMMIT PREPARED` on both finished the job; Omar's request
+then answered 409 correctly, and both `pg_prepared_xacts` were empty again.
+
+## After
+
+- **Checks:** `python -m unittest` -> 31 tests OK, `lint-imports` -> "Contracts: 3 kept, 0 broken."
+  34 green.
+- **Measured:** two-phase commit took 1.5 ms against 0.7 ms one after the other, three runs of 200
+  each way (`docs/two-phase-cost.md`). Five disk writes against two.
+- **Live:** nora-r8 -> 201 with a payment and a `commit` decision; ali-r7 -> 402 and Ali still has
+  100.00; the payments database stopped -> 503 in 0.005 s and neither database changed; started
+  again -> 201.
+- **Still open:** the confirmation email is queued before the commit, so an aborted booking can still
+  have sent one, and there is no automatic recovery for a promise a dead coordinator left. P12c.
+
+
+# P12c design notes
+
+## The bug the tests could not see
+
+All 45 tests were green and `GET /reservations/R101` answered `"specialRequest": null` for a
+reservation whose row in PostgreSQL said `late checkout`. Two separate reasons, both of the same
+kind: the tests run against the in-memory store, where nothing has to be mapped and nothing has to
+be committed.
+
+- **The read dropped the two new columns.** `ReservationRow` did not map `special_request` or
+  `version`, so `find` built a `Reservation` with the defaults the constructor gives - `None` and
+  `{}`. The in-memory store hands back the same object the edit changed, so it could never show this.
+  Mapping them needs a Python-side default on each (`default=None`, `default=dict`): a mapped column
+  with none is sent as an explicit NULL, which is exactly how P11's `created_at` broke.
+- **The clash was rolled back with its own 409.** The unit of work commits a 2xx and rolls back
+  everything else, and a clash is the one refusal that still has something to write down. So the
+  answer said "both are kept" and the `clashes` table was empty. Now the answer carries
+  `keeps_writes` and the transaction asks it, instead of reading the status code.
+
+Both were found by one `psql` session after a 409 that claimed otherwise. The lesson is the same one
+as P09 and P11: a store that keeps objects in a list cannot be wrong about mapping, defaults or
+transactions, so it cannot catch a bug about any of them.
+
+## Why the room is held before the card is charged
+
+The saga's first step commits a `Pending` reservation, and `Pending` counts in the exclusion
+constraint. That costs something real - a guest whose deposit is then declined held the nights for
+the length of a card transaction - and it buys the thing that matters: the hotel never takes money
+for a room it cannot give. Step 4 crashed the app after the charge and an overlapping `INSERT` by
+hand was still refused by the constraint, which is the proof that the hold is not just a status
+column (`docs/saga-trace.md`).
+
+The other order fails the way P12b's Step 2 failed, only with the halves swapped.
+
+## Why publish, then mark; and record, then send
+
+Both pairs are written in the order that risks doing something twice rather than not at all.
+
+| | first | then | what a crash in between costs |
+|---|---|---|---|
+| relay | publish to the broker | mark the row sent | the note is published again |
+| email service | record the note id | send the email | that email is never sent |
+
+The relay's order gives at-least-once delivery, and the email service's primary key turns that back
+into exactly one email per note. The email service's own order is the opposite choice, deliberately:
+recording first means a crash loses one email, while sending first would mean a crash sends a second
+one, and there is nothing further down the line to swallow it.
+
+## Three smaller decisions
+
+- **Request ids are made once, in step 1.** `c-R101` and `r-R101` come from the reservation id the
+  sequence handed out, never from anything a client sent, and they are reused unchanged on every
+  attempt. That is P11's idempotency key pointed at somebody else's system.
+- **A refund of a charge that was never made is voided, not paid.** It is what lets 503
+  `DepositUnconfirmed` be answered honestly: the app assumes the money moved, and the card company
+  sorts out the case where it did not.
+- **`stuck` is not retried.** A closed card will not open. The row carries the amount, the request id
+  and the reason, and `WHERE state = 'stuck'` is the in-tray.
+
+## After
+
+- **Checks:** `python -m unittest` -> 45 tests OK, `lint-imports` -> "Contracts: 3 kept, 0 broken."
+- **Against PostgreSQL, Redis and the card company:** the broker stopped and a booking still
+  answered 201 with its note unsent; starting the broker sent it and emailed once; a crash between
+  publishing and marking put note 9002 in the stream twice and still sent one email (`XLEN notes` 3,
+  `XPENDING` 0); a declined deposit answered 402 and left the room free, the attempt recorded and the
+  balance untouched; a crash after the charge left `room_reserved` holding the room, and recovery
+  ended `stuck` with a closed card and `compensated` with an open one; three edits answered 200,
+  409 `VersionStale` and 409 `EditClash`, with both sides kept once however often the clash is
+  reported.
+- **Faster, not slower:** `tools/burst.py` -> 30 accepted, 0 rejected, slowest 32 ms, total 0.3 s
+  (P10: 30.2 s with 19 confirmations refused). The relay was 9 notes behind straight after the burst
+  and level six seconds later.
+- **Unchanged:** `--demo`, `--race`, `tools/measure.py`, `tools/race_http.py`, the replica and
+  read-your-writes (ADR-006), the search cache - which the saga now clears after every step that
+  held or let go of a room.
+- **Deleted:** `hotel_booking/api_commit.py`, `tools/commit_cost.py`, `test_commit.py` and the
+  `decisions` table. ADR-007 is superseded by ADR-008, and so is ADR-004.
+- **Still open:** nothing elects a single relay; the outbox, the emails log and the clashes table are
+  never pruned; a clash is settled by a person at the counter, which is where this practice leaves it.

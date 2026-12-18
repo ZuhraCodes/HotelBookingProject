@@ -1,14 +1,21 @@
 # tools/burst.py
 """Sends a burst of bookings as fast as it can, then reads GET /stats.
 
+P12c: there is no queue to measure any more. The confirmation is a row written in the booking's own
+transaction (the outbox), and the relay carries it to the broker outside the request, so nothing can
+be dropped for being too busy and no booking waits for an email. What the burst measures now is the
+cost of the saga itself: three commits a booking - hold, charge the card, confirm - with a round trip
+to the card company in the middle.
+
 python tools/burst.py
 
 Every booking is for a different room and night - R7 and R8, one night each, 1 to 15 December -
-so all 30 are legal under P09's exclusion constraint and nothing is refused by the booking rule.
-Whatever is refused here was refused by the notification queue, which is the thing being measured.
+so all 30 are legal under P09's exclusion constraint and nothing is refused for overlapping. Each
+guest has an account with enough money in db/payments.sql, so the deposits are all accepted too:
+anything refused here is worth reading the app's output for.
 
-Start the app with HOTEL_EMAIL_SECONDS=1 first, so the confirmation sender is as slow as a real
-mail server.
+A slow mail server no longer slows a booking down at all: HOTEL_EMAIL_SECONDS=1 only slows the email
+service's own loop, away from the request.
 """
 from __future__ import annotations
 

@@ -1,15 +1,17 @@
 # hotel_booking/reservations/internal.py
 from __future__ import annotations
 
+import json
 import threading
 from datetime import date
 
 from sqlalchemy import exists, func, select, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from hotel_booking.reservations.booking import OverlapRejected
-from hotel_booking.reservations.domain import DateRange, Guest, Reservation
+from hotel_booking.reservations.booking import OverlapRejected, SpecialRequestState
+from hotel_booking.reservations.domain import DateRange, Guest, Reservation, ReservationStatus
 from hotel_booking.reservations.idempotency import KeyClaim
 from hotel_booking.rooms import Room
 
@@ -27,6 +29,8 @@ class InMemoryReservationStore:
 
     def __init__(self) -> None:
         self._rows: list[Reservation] = []
+        # P12c Step 5: the clashes a test reads, in the shape the clashes table keeps them.
+        self.clashes: list[tuple[str, str | None, dict[str, int], str | None, dict[str, int]]] = []
         # save must check and append without another thread fitting in between: this list is the
         # whole database here, so this lock is this store's version of the exclusion constraint.
         self._lock = threading.Lock()
@@ -45,7 +49,7 @@ class InMemoryReservationStore:
         with self._lock:
             if self.has_overlap(reservation.room, reservation.stay):
                 raise OverlapRejected(
-                    f"{reservation.room.number} already has a confirmed reservation for these nights.")
+                    f"{reservation.room.number} already has a reservation holding these nights.")
             self._rows.append(reservation)
 
     def find(self, reservation_id: str) -> Reservation | None:
@@ -53,6 +57,26 @@ class InMemoryReservationStore:
 
     def count_confirmed(self, room: Room, stay: DateRange) -> int:
         return sum(1 for row in self._rows if row.blocks(room, stay))
+
+    # ------------------------------------------------------------------ P12c Step 5
+
+    def lock_special_request(self, reservation_id: str) -> SpecialRequestState | None:
+        found = self.find(reservation_id)
+        if found is None:
+            return None
+        return SpecialRequestState(found.status, found.special_request, dict(found.version))
+
+    def write_special_request(self, reservation_id: str, request_text: str | None,
+                              version: dict[str, int]) -> None:
+        found = self.find(reservation_id)
+        found.special_request = request_text
+        found.version = dict(version)
+
+    def keep_clash(self, reservation_id: str, kept: SpecialRequestState, other_text: str | None,
+                   other_version: dict[str, int]) -> None:
+        clash = (reservation_id, kept.text, dict(kept.version), other_text, dict(other_version))
+        if clash not in self.clashes:  # the tablet sending the same edit twice is still one clash
+            self.clashes.append(clash)
 
 
 class InMemoryIdempotencyStore:
@@ -84,6 +108,13 @@ class InMemoryIdempotencyStore:
         with self._lock:
             self._keys.pop(key, None)
 
+    def release_for(self, reservation_id: str) -> None:
+        # P12c: the saga decided "not booked" for this reservation; whichever key claimed it is freed.
+        with self._lock:
+            for key, (_, claimed) in list(self._keys.items()):
+                if claimed == reservation_id:
+                    del self._keys[key]
+
 
 class ReservationsTables(DeclarativeBase):
     """The tables the Reservations module owns."""
@@ -99,6 +130,10 @@ class ReservationRow(ReservationsTables):
     check_in: Mapped[date]
     check_out: Mapped[date]
     status: Mapped[str]
+    # P12c Step 5: mapped so that a read shows what an edit wrote. Both carry a Python-side default,
+    # because a mapped column with none would be sent as an explicit NULL and version is NOT NULL.
+    special_request: Mapped[str | None] = mapped_column(default=None)
+    version: Mapped[dict[str, int]] = mapped_column(JSONB, default=dict)
 
 
 class IdempotencyKeyRow(ReservationsTables):
@@ -147,6 +182,11 @@ class PostgresIdempotencyStore:
         self._session.delete(row)
         self._session.flush()
 
+    def release_for(self, reservation_id: str) -> None:
+        # P12c: the key is known by the reservation it produced, not by its own name.
+        self._session.execute(text("DELETE FROM idempotency_keys WHERE reservation_id = :id"),
+                              {"id": reservation_id})
+
 
 class PostgresReservationStore:
     """Keeps reservations in PostgreSQL. main.py creates one per request (a unit of work): it
@@ -161,7 +201,7 @@ class PostgresReservationStore:
         return self._session.scalar(select(func.count()).select_from(ReservationRow))
 
     def has_overlap(self, room: Room, stay: DateRange) -> bool:
-        return self._session.scalar(select(exists(self._confirmed(room, stay))))
+        return self._session.scalar(select(exists(self._holding(room, stay))))
 
     def next_reservation_id(self) -> str:
         # nextval never hands the same number to two callers, and it does not wait for, or roll
@@ -183,7 +223,7 @@ class PostgresReservationStore:
             except IntegrityError as error:
                 if NO_OVERLAP_CONSTRAINT in str(error.orig):
                     raise OverlapRejected(
-                        f"{reservation.room.number} already has a confirmed reservation for these nights.") from error
+                        f"{reservation.room.number} already has a reservation holding these nights.") from error
                 raise  # a duplicate id, or anything else: a real fault, not a double booking
             except OperationalError as error:
                 # P11: two requests that claim keys and insert reservations in a different order
@@ -197,26 +237,54 @@ class PostgresReservationStore:
         if row is None:
             return None
         reservation = Reservation(row.id, Guest(row.guest_name, row.guest_email), self._rooms[row.room],
-                                  DateRange(row.check_in, row.check_out))
-        if row.status == "Cancelled":
-            reservation.cancel()
+                                  DateRange(row.check_in, row.check_out), ReservationStatus(row.status))
+        # P12c Step 5: the guest's special request and the version it carries travel with the booking,
+        # so GET /reservations/{id} answers with what the last edit stored.
+        reservation.special_request, reservation.version = row.special_request, dict(row.version)
         self._loaded.append((row, reservation))
         return reservation
 
     def count_confirmed(self, room: Room, stay: DateRange) -> int:
-        return self._session.scalar(select(func.count()).select_from(self._confirmed(room, stay).subquery()))
+        return self._session.scalar(select(func.count()).select_from(self._holding(room, stay).subquery()))
+
+    # ------------------------------------------------------------------ P12c Step 5
+
+    def lock_special_request(self, reservation_id: str) -> SpecialRequestState | None:
+        # FOR UPDATE: two edits of one booking at the same moment are compared one after the other,
+        # each against what the other left - never both against the same old version.
+        row = self._session.execute(text(
+            "SELECT status, special_request, version FROM reservations WHERE id = :id FOR UPDATE"),
+            {"id": reservation_id}).first()
+        if row is None:
+            return None
+        return SpecialRequestState(ReservationStatus(row.status), row.special_request, dict(row.version))
+
+    def write_special_request(self, reservation_id: str, request_text: str | None,
+                              version: dict[str, int]) -> None:
+        self._session.execute(text(
+            "UPDATE reservations SET special_request = :request, version = CAST(:version AS jsonb) WHERE id = :id"),
+            {"request": request_text, "version": json.dumps(version), "id": reservation_id})
+
+    def keep_clash(self, reservation_id: str, kept: SpecialRequestState, other_text: str | None,
+                   other_version: dict[str, int]) -> None:
+        # ON CONFLICT DO NOTHING: the tablet sending the same edit twice is still one clash.
+        self._session.execute(text(
+            "INSERT INTO clashes (reservation_id, kept_request, kept_version, other_request, other_version)"
+            " VALUES (:id, :kept, CAST(:kept_version AS jsonb), :other, CAST(:other_version AS jsonb))"
+            " ON CONFLICT DO NOTHING"),
+            {"id": reservation_id, "kept": kept.text, "kept_version": json.dumps(kept.version),
+             "other": other_text, "other_version": json.dumps(other_version)})
 
     def save_changes(self) -> None:
         """The end of the request: copy each loaded reservation's status to its row; SQLAlchemy writes
-        what changed. P11: it flushes rather than commits, because the unit of work now owns one
-        explicit transaction and decides from the answer whether to commit it."""
+        what changed. P11: it flushes rather than commits, because the unit of work owns the transaction."""
         for row, reservation in self._loaded:
             row.status = reservation.status.value
         self._session.flush()
 
     @staticmethod
-    def _confirmed(room: Room, stay: DateRange):
-        # Confirmed reservations of this room that share at least one night with the stay.
+    def _holding(room: Room, stay: DateRange):
+        # P12c: reservations of this room that hold at least one night of the stay - Pending counts.
         return select(ReservationRow.id).where(
-            ReservationRow.room == room.number, ReservationRow.status == "Confirmed",
+            ReservationRow.room == room.number, ReservationRow.status.in_(("Pending", "Confirmed")),
             ReservationRow.check_in < stay.check_out, stay.check_in < ReservationRow.check_out)

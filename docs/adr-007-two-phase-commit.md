@@ -2,6 +2,10 @@
 
 ## Status
 
+**Superseded by ADR-008** (P12c, 6 December 2026): the deposit is taken by a card company now, which
+will not hold a transaction open for us, so the booking is a saga instead. What is written below was
+true of P12b and is kept for the reasoning and the measurements.
+
 Accepted - P12b, 6 December 2026. Extends ADR-003 (the booking rule in the database) and ADR-005
 (idempotent booking). Does not replace ADR-006: the replica is a copy, the payments database is not.
 
